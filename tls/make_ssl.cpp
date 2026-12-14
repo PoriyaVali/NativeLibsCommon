@@ -22,8 +22,8 @@ namespace ag::tls {
 
 namespace {
 
-// Chrome and Chrome Canary share every ClientHello trait except the ones Canary added; the
-// differences are called out at each use site.
+// Chrome Canary currently sends the same ClientHello as Chrome stable (captured November 2026),
+// so both profiles share every trait. Keep them apart here if a new Canary capture differs.
 bool is_chrome_profile(TlsClientProfile p) {
     return p == TlsClientProfile::CHROME || p == TlsClientProfile::CHROME_CANARY;
 }
@@ -55,15 +55,13 @@ const char *cipher_list_for(TlsClientProfile profile) {
             "ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA:"
             "AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA:"
             "ECDHE-ECDSA-DES-CBC3-SHA:ECDHE-RSA-DES-CBC3-SHA:DES-CBC3-SHA";
-    // NSS order, verbatim from wreq-util's Firefox CIPHER_LIST_1 (what its Firefox 135+ profiles,
-    // including 151, emit). Note the two quirks: the ECDSA/RSA pairs interleave per algorithm rather
-    // than listing all ECDSA first, and the ECDHE CBC block runs ECDSA AES256-then-AES128 but RSA
-    // AES128-then-AES256.
+    // NSS order, captured from Firefox 159.0.1. Note the quirk: the ECDSA/RSA pairs interleave per
+    // algorithm rather than listing all ECDSA first. Firefox 159 no longer offers the
+    // ECDHE-ECDSA-AES128/256-SHA suites.
     static const char *const FIREFOX =
             "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
             "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
             "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
-            "ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:"
             "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:"
             "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
     // OkHttp / Conscrypt default suite set.
@@ -94,7 +92,7 @@ const char *cipher_list_for(TlsClientProfile profile) {
         return OPENSSL;
     case TlsClientProfile::CHROME:
     case TlsClientProfile::CHROME_CANARY:
-    case TlsClientProfile::DEFAULT:
+    case TlsClientProfile::BORINGSSL_DEFAULT:
         break;
     }
     return CHROME;
@@ -109,7 +107,7 @@ std::pair<const uint16_t *, size_t> groups_for(TlsClientProfile profile) {
             SSL_GROUP_SECP521R1};
     static constexpr uint16_t FIREFOX[] = {
             SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519, SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1,
-            SSL_GROUP_SECP521R1, SSL_GROUP_FFDHE2048, SSL_GROUP_FFDHE3072};
+            SSL_GROUP_SECP521R1};
     static constexpr uint16_t OKHTTP[] = {SSL_GROUP_X25519, SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1};
     // Approximates OpenSSL's supported_groups. OpenSSL also advertises x448,
     // which BoringSSL does not implement; supported_groups is not part of JA4,
@@ -128,7 +126,7 @@ std::pair<const uint16_t *, size_t> groups_for(TlsClientProfile profile) {
         return {OPENSSL, std::size(OPENSSL)};
     case TlsClientProfile::CHROME:
     case TlsClientProfile::CHROME_CANARY:
-    case TlsClientProfile::DEFAULT:
+    case TlsClientProfile::BORINGSSL_DEFAULT:
         break;
     }
     return {CHROME, std::size(CHROME)};
@@ -136,8 +134,8 @@ std::pair<const uint16_t *, size_t> groups_for(TlsClientProfile profile) {
 
 // Per-profile signature algorithms. Order is significant for JA4 (kept verbatim).
 std::pair<const uint16_t *, size_t> sigalgs_for(TlsClientProfile profile) {
-    // Chrome 150 prepended the ML-DSA codepoints; Chrome 152 left the list alone, so both Chrome
-    // profiles share it.
+    // Chrome 150 prepended the ML-DSA codepoints; later versions left the list alone, so both
+    // Chrome profiles share it. Both also prepend a GREASE value (see make_ssl).
     static constexpr uint16_t CHROME[] = {0x0904, 0x0905, 0x0906, // ML-DSA (mldsa44, mldsa65, mldsa87)
             SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_RSA_PKCS1_SHA256,
             SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA384, SSL_SIGN_RSA_PKCS1_SHA384,
@@ -164,7 +162,7 @@ std::pair<const uint16_t *, size_t> sigalgs_for(TlsClientProfile profile) {
         return {OKHTTP, std::size(OKHTTP)};
     case TlsClientProfile::CHROME:
     case TlsClientProfile::CHROME_CANARY:
-    case TlsClientProfile::DEFAULT:
+    case TlsClientProfile::BORINGSSL_DEFAULT:
     // OPENSSL uses OPENSSL_SIGALGS via SSL_set_raw_verify_algorithm_prefs, not
     // this table; handled here only for switch exhaustiveness.
     case TlsClientProfile::OPENSSL_DEFAULT:
@@ -263,7 +261,8 @@ std::pair<const uint16_t *, size_t> extension_order_for(TlsClientProfile profile
     case TlsClientProfile::OPENSSL_DEFAULT:
         return {OPENSSL, std::size(OPENSSL)};
     case TlsClientProfile::CHROME:
-    case TlsClientProfile::DEFAULT:
+    case TlsClientProfile::CHROME_CANARY:
+    case TlsClientProfile::BORINGSSL_DEFAULT:
         break;
     }
     return {nullptr, 0};
@@ -285,6 +284,44 @@ constexpr uint16_t OPENSSL_SIGALGS[] = {
         0x0401, 0x0501, 0x0601, // rsa_pkcs1_sha256/384/512
         0x0303, 0x0301, 0x0302, // ecdsa_sha224, rsa_pkcs1_sha224, dsa_sha224
         0x0402, 0x0502, 0x0602, // dsa_sha256/384/512
+};
+
+// Trust anchor IDs (draft-ietf-tls-trust-anchor-ids) that Chrome requests in the `trust_anchors`
+// ClientHello extension, in wire format (each ID 8-bit-length-prefixed) and in Chrome's order.
+// Captured from a Chrome stable ClientHello in November 2026. Chrome sends the same list to
+// every host, not only to hosts with a DNS hint. Each ID is a relative OID; it is shown in the
+// comment. Update the list when a new Chrome capture shows a different one.
+constexpr uint8_t CHROME_TRUST_ANCHOR_IDS[] = {
+        // clang-format off
+        0x05, 0x82, 0xdf, 0x13, 0x02, 0x01,                   // 44947.2.1
+        0x05, 0x82, 0xdf, 0x13, 0x02, 0x06,                   // 44947.2.6
+        0x05, 0x82, 0xdf, 0x13, 0x02, 0x0d,                   // 44947.2.13
+        0x05, 0x82, 0xdf, 0x13, 0x02, 0x0e,                   // 44947.2.14
+        0x05, 0x82, 0xdf, 0x13, 0x02, 0x0f,                   // 44947.2.15
+        0x05, 0x82, 0xdf, 0x13, 0x02, 0x12,                   // 44947.2.18
+        0x05, 0x82, 0xdf, 0x13, 0x02, 0x13,                   // 44947.2.19
+        0x05, 0x82, 0xdf, 0x13, 0x02, 0x14,                   // 44947.2.20
+        0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07, // 52580.200109.1.7
+        0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x08, // 52580.200109.1.8
+        0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09, // 52580.200109.1.9
+        0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a, // 52580.200109.1.10
+        0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b, // 52580.200109.1.11
+        0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c, // 52580.200109.1.12
+        0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0d, // 52580.200109.1.13
+        0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12, // 52580.200109.1.18
+        0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x13, // 52580.200109.1.19
+        0x04, 0xd6, 0x79, 0x09, 0x01,                         // 11129.9.1
+        0x04, 0xd6, 0x79, 0x09, 0x04,                         // 11129.9.4
+        0x04, 0xd6, 0x79, 0x09, 0x05,                         // 11129.9.5
+        0x04, 0xd6, 0x79, 0x09, 0x06,                         // 11129.9.6
+        0x04, 0xd6, 0x79, 0x09, 0x07,                         // 11129.9.7
+        0x04, 0xd6, 0x79, 0x09, 0x08,                         // 11129.9.8
+        0x04, 0xd6, 0x79, 0x09, 0x0a,                         // 11129.9.10
+        0x04, 0xd6, 0x79, 0x09, 0x0b,                         // 11129.9.11
+        0x04, 0xd6, 0x79, 0x09, 0x0c,                         // 11129.9.12
+        0x04, 0xd6, 0x79, 0x09, 0x0d,                         // 11129.9.13
+        0x04, 0xd6, 0x79, 0x09, 0x0f,                         // 11129.9.15
+        // clang-format on
 };
 
 int DecompressBrotliCert(
@@ -407,17 +444,17 @@ std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
 
 // Mimic a browser's ClientHello if we are using BoringSSL.
 //
-// DEFAULT is deliberately left alone: it inherits BoringSSL's own ClientHello, so its fingerprint
-// tracks the library version rather than anything we picked. Note that as of boring-2026-05-08 that
-// means DEFAULT does *not* advertise ML-DSA, even though the library can verify it: upstream added
-// the ML-DSA codepoints to `kSignSignatureAlgorithms` (what it will sign with) but not to
-// `kVerifySignatureAlgorithms` (what a client advertises for the server's certificate). Chrome
-// overrides the same list explicitly, which is why the CHROME profile below carries them and this
-// one does not. When a future BoringSSL bump adds ML-DSA to the verify list, DEFAULT picks it up on
-// its own and the expected JA4 in `MakeSsl.Ja4Profiles` needs re-recording — that change is
-// expected, not a regression.
+// BORINGSSL_DEFAULT is deliberately left alone: it inherits BoringSSL's own ClientHello, so its
+// fingerprint tracks the library version rather than anything we picked. Note that as of
+// boring-2026-05-08 that means BORINGSSL_DEFAULT does *not* advertise ML-DSA, even though the
+// library can verify it: upstream added the ML-DSA codepoints to `kSignSignatureAlgorithms` (what
+// it will sign with) but not to `kVerifySignatureAlgorithms` (what a client advertises for the
+// server's certificate). Chrome overrides the same list explicitly, which is why the CHROME profile
+// below carries them and this one does not. When a future BoringSSL bump adds ML-DSA to the verify
+// list, BORINGSSL_DEFAULT picks it up on its own and the expected JA4 in `MakeSsl.Ja4Profiles`
+// needs re-recording — that change is expected, not a regression.
 #ifdef OPENSSL_IS_BORINGSSL
-    if (profile != TlsClientProfile::DEFAULT) {
+    if (profile != TlsClientProfile::BORINGSSL_DEFAULT) {
         // ECH GREASE: sent by Chrome and Firefox.
         if (is_chrome_profile(profile) || profile == TlsClientProfile::FIREFOX) {
             SSL_set_enable_ech_grease(ssl.get(), 1);
@@ -432,17 +469,21 @@ std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
             SSL_set_alps_use_new_codepoint(ssl.get(), 1);
         }
 
-        if (profile == TlsClientProfile::CHROME_CANARY) {
-            // `server_padding` (0x12e0 = 4832) asks the server to pad EncryptedExtensions by the
-            // requested number of bytes; Chrome requests 1000.
-            SSL_set_server_padding_request(ssl.get(), 1000);
+        if (is_chrome_profile(profile)) {
             // A GREASE value at the head of signature_algorithms. This affects neither JA4 (which
             // strips GREASE before hashing) nor JA3 (which does not cover signature algorithms at
             // all) — only the raw bytes. It is still worth sending: implementations that hash
             // GREASE instead of stripping it (tshark, for example) derive a different JA4_c from
-            // every Chrome 152 handshake, so a client omitting it would stand out by hashing to
+            // every Chrome handshake, so a client omitting it would stand out by hashing to
             // one stable value under those tools.
             SSL_set_grease_sigalgs_enabled(ssl.get(), 1);
+            // `trust_anchors` (0xca34) with Chrome's fixed list of trust anchor IDs. It is part of
+            // the JA4_c extension hash. Advertise-only: `make_ssl` does not implement the retry
+            // flow of the draft, and certificate verification is not affected.
+            if (!SSL_set1_requested_trust_anchors(
+                        ssl.get(), CHROME_TRUST_ANCHOR_IDS, std::size(CHROME_TRUST_ANCHOR_IDS))) {
+                return "Failed to set trust anchors";
+            }
         }
 
         // Safari does not advertise the session_ticket extension.
@@ -473,12 +514,23 @@ std::variant<SslPtr, std::string> make_ssl(const SslInitParameters &params) {
             }
         }
 
-        // Firefox-specific extensions: record_size_limit (RFC 8449) and delegated_credentials (RFC 9345).
+        // Firefox-specific traits: record_size_limit (RFC 8449), delegated_credentials (RFC 9345)
+        // and an explicit key_share list. FIREFOX_KEY_SHARES must stay a subsequence of
+        // groups_for(FIREFOX), in the same order, because BoringSSL only builds shares for
+        // advertised groups.
         if (profile == TlsClientProfile::FIREFOX) {
             SSL_set_record_size_limit(ssl.get(), 0x4001);
             static constexpr uint16_t FIREFOX_DC_SIGALGS[] = {SSL_SIGN_ECDSA_SECP256R1_SHA256,
                     SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_ECDSA_SECP521R1_SHA512, SSL_SIGN_ECDSA_SHA1};
             SSL_set_delegated_credentials(ssl.get(), FIREFOX_DC_SIGALGS, std::size(FIREFOX_DC_SIGALGS));
+
+            // Firefox sends three key shares: one post-quantum, X25519 and P-256. BoringSSL sends
+            // only one post-quantum and one classical share by default.
+            static constexpr uint16_t FIREFOX_KEY_SHARES[] = {
+                    SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519, SSL_GROUP_SECP256R1};
+            if (!SSL_set1_client_key_shares(ssl.get(), FIREFOX_KEY_SHARES, std::size(FIREFOX_KEY_SHARES))) {
+                return "Failed to set client key shares";
+            }
         }
 
         if (!quic) {

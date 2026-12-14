@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -13,6 +15,7 @@
 
 #include "common/tls/make_ssl.h"
 
+#include "client_hello.h"
 #include "ja4.h"
 
 // Build the ClientHello bytes (the first TLS record) for the given profile.
@@ -55,39 +58,23 @@ static std::string client_hello_ja4(ag::tls::TlsClientProfile profile) {
     return ag::ja4::compute({hello.data(), hello.size()}, false);
 }
 
-static bool is_grease_value(uint16_t v) {
-    return (v & 0x0f0f) == 0x0a0a && ((v >> 8) & 0xff) == (v & 0xff);
-}
-
 // Returns the ClientHello extension types for |profile| in wire order, with
 // GREASE (RFC 8701) and padding stripped. Unlike JA4 — which sorts the extension
 // list before hashing — this preserves order, so it guards the fixed extension
 // ordering that the Safari and Firefox profiles must reproduce.
 static std::vector<uint16_t> client_hello_extensions(
         ag::tls::TlsClientProfile profile, const char *sni = "example.org") {
-    std::vector<uint16_t> out;
     std::vector<uint8_t> h = build_client_hello(profile, sni);
-    if (h.size() < 44) {
-        return out;
+    std::optional<ag::tls::test::ClientHello> hello = ag::tls::test::parse_client_hello({h.data(), h.size()}, false);
+    if (!hello.has_value()) {
+        return {};
     }
-    auto u16 = [&](size_t o) { return (uint16_t) ((h[o] << 8) | h[o + 1]); };
-    size_t p = 5 + 4; // TLS record header + handshake header
-    p += 2 + 32;      // client_version + random
-    p += 1 + h[p];    // session_id
-    p += 2 + u16(p);  // cipher_suites
-    p += 1 + h[p];    // compression_methods
-    if (p + 2 > h.size()) {
-        return out;
-    }
-    size_t ext_end = p + 2 + u16(p);
-    p += 2;
-    while (p + 4 <= ext_end && p + 4 <= h.size()) {
-        uint16_t type = u16(p);
-        uint16_t len = u16(p + 2);
-        if (!is_grease_value(type) && type != TLSEXT_TYPE_padding) {
+
+    std::vector<uint16_t> out;
+    for (uint16_t type : hello->extensions) {
+        if (!ag::tls::test::is_grease_value(type) && type != TLSEXT_TYPE_padding) {
             out.push_back(type);
         }
-        p += 4 + (size_t) len;
     }
     return out;
 }
@@ -101,10 +88,13 @@ TEST(MakeSsl, Ja4Profiles) {
         const char *expected;
     };
     const Case cases[] = {
-            {ag::tls::TlsClientProfile::CHROME, "Chrome150", "t13d1516h2_8daaf6152771_806a8c22fdea"},
-            {ag::tls::TlsClientProfile::CHROME_CANARY, "Chrome152", "t13d1517h2_8daaf6152771_c4845d6bf6c5"},
+            // Reference captured from Chrome stable (November 2026). The resumption `pre_shared_key`
+            // extension is excluded, because the test ClientHello does not resume a session.
+            {ag::tls::TlsClientProfile::CHROME, "Chrome", "t13d1517h2_8daaf6152771_cb7bf5808d99"},
+            // Reference captured from Chrome Canary (November 2026): the same as Chrome stable.
+            {ag::tls::TlsClientProfile::CHROME_CANARY, "ChromeCanary", "t13d1517h2_8daaf6152771_cb7bf5808d99"},
             {ag::tls::TlsClientProfile::SAFARI, "Safari26", "t13d2013h2_a09f3c656075_7f0f34a4126d"},
-            {ag::tls::TlsClientProfile::FIREFOX, "Firefox151", "t13d1717h2_5b57614c22b0_3cbfd9057e0d"},
+            {ag::tls::TlsClientProfile::FIREFOX, "Firefox159", "t13d1517h2_8daaf6152771_3cbfd9057e0d"},
             {ag::tls::TlsClientProfile::OKHTTP, "OkHttp5", "t13d1613h2_46e7e9700bed_eca864cca44a"},
             // Reference captured from `openssl s_client -servername ... ` (OpenSSL 3.6.2).
             {ag::tls::TlsClientProfile::OPENSSL_DEFAULT, "OpenSSL3.6", "t13d301100_1d37bd780c83_8e6e362c5eac"},
@@ -113,7 +103,7 @@ TEST(MakeSsl, Ja4Profiles) {
             // watch for is ML-DSA: boring-2026-05-08 can verify it but does not advertise it here
             // (see the note in make_ssl.cpp), so when a later BoringSSL adds the codepoints to its
             // default verify list, this fingerprint gains them without any change on our side.
-            {ag::tls::TlsClientProfile::DEFAULT, "Default", ""},
+            {ag::tls::TlsClientProfile::BORINGSSL_DEFAULT, "BoringSSLDefault", ""},
     };
     for (const auto &c : cases) {
         std::string ja4 = client_hello_ja4(c.profile);
@@ -122,6 +112,113 @@ TEST(MakeSsl, Ja4Profiles) {
         if (c.expected[0] != '\0') {
             EXPECT_EQ(c.expected, ja4) << c.name << ": JA4 mismatch vs reference";
         }
+    }
+}
+
+// The profile-side lists that the weekly browser test compares. Pin them here so a change in
+// make_ssl.cpp fails `make test`, not only the weekly macOS run.
+TEST(MakeSsl, ParsedClientHelloFields) {
+    struct Case {
+        ag::tls::TlsClientProfile profile;
+        const char *name;
+        std::vector<uint16_t> groups;
+        std::vector<uint16_t> key_share_groups;
+        std::vector<uint16_t> supported_versions;
+    };
+    const std::vector<uint16_t> key_shares = {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519};
+    const std::vector<uint16_t> firefox_key_shares = {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519, SSL_GROUP_SECP256R1};
+    const std::vector<uint16_t> versions = {0x0304, 0x0303};
+    const Case cases[] = {
+            {ag::tls::TlsClientProfile::CHROME, "CHROME",
+                    {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519, SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1}, key_shares,
+                    versions},
+            {ag::tls::TlsClientProfile::CHROME_CANARY, "CHROME_CANARY",
+                    {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519, SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1}, key_shares,
+                    versions},
+            {ag::tls::TlsClientProfile::FIREFOX, "FIREFOX",
+                    {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519, SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1,
+                            SSL_GROUP_SECP521R1},
+                    firefox_key_shares, versions},
+            {ag::tls::TlsClientProfile::SAFARI, "SAFARI",
+                    {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519, SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1,
+                            SSL_GROUP_SECP521R1},
+                    key_shares, versions},
+    };
+    for (const auto &c : cases) {
+        std::vector<uint8_t> h = build_client_hello(c.profile);
+        std::optional<ag::tls::test::ClientHello> hello =
+                ag::tls::test::parse_client_hello({h.data(), h.size()}, false);
+        ASSERT_TRUE(hello.has_value()) << c.name;
+        EXPECT_EQ(c.groups, ag::tls::test::without_grease(hello->supported_groups)) << c.name;
+        EXPECT_EQ(c.key_share_groups, ag::tls::test::without_grease(hello->key_share_groups)) << c.name;
+        EXPECT_EQ(c.supported_versions, ag::tls::test::without_grease(hello->supported_versions)) << c.name;
+    }
+}
+
+// A truncated handshake message must be rejected. The record has a 4-byte handshake header
+// that declares a 38-byte body, but the record carries only 35 body bytes.
+TEST(MakeSsl, RejectsTruncatedClientHello) {
+    // TLS record: handshake, TLS 1.2, 39 bytes; ClientHello declares 38 body bytes.
+    std::vector<uint8_t> record = {0x16, 0x03, 0x03, 0x00, 0x27, 0x01, 0x00, 0x00, 0x26};
+    record.resize(record.size() + 35, 0);
+    EXPECT_FALSE(ag::tls::test::parse_client_hello({record.data(), record.size()}, false).has_value());
+    EXPECT_TRUE(ag::ja4::compute({record.data(), record.size()}, false).empty());
+}
+
+// Returns the body of the first ClientHello extension of |type| for |profile|, or nullopt if the
+// extension is not sent.
+static std::optional<std::vector<uint8_t>> client_hello_extension(ag::tls::TlsClientProfile profile, uint16_t type) {
+    std::vector<uint8_t> h = build_client_hello(profile);
+    std::optional<ag::tls::test::ClientHello> hello = ag::tls::test::parse_client_hello({h.data(), h.size()}, false);
+    if (!hello.has_value()) {
+        return std::nullopt;
+    }
+    for (const ag::tls::test::Extension &extension : hello->extension_details) {
+        if (extension.type == type) {
+            return extension.data;
+        }
+    }
+    return std::nullopt;
+}
+
+// Both Chrome profiles send `trust_anchors` with Chrome's ID list and a GREASE value at the head of
+// signature_algorithms. No profile sends `server_padding`: Chrome Canary stopped sending it. The other
+// profiles send none of these.
+TEST(MakeSsl, ChromeExtensions) {
+    // The whole `trust_anchors` extension body (16-bit list length, then 28 length-prefixed IDs),
+    // copied verbatim from a captured Chrome ClientHello. It is kept as hex, separately from the
+    // table in make_ssl.cpp, so that an error in either copy makes this test fail.
+    static constexpr std::string_view TRUST_ANCHORS_HEX =
+            "00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df1302120582"
+            "df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d010908839a"
+            "648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d"
+            "011208839a648c9b2d011304d679090104d679090404d679090504d679090604d679090704d67909"
+            "0804d679090a04d679090b04d679090c04d679090d04d679090f";
+    std::vector<uint8_t> trust_anchors_expected;
+    for (size_t i = 0; i + 1 < TRUST_ANCHORS_HEX.size(); i += 2) {
+        trust_anchors_expected.push_back(
+                (uint8_t) std::stoul(std::string(TRUST_ANCHORS_HEX.substr(i, 2)), nullptr, 16));
+    }
+    ASSERT_EQ(2 + 184, trust_anchors_expected.size());
+
+    for (auto profile : {ag::tls::TlsClientProfile::CHROME, ag::tls::TlsClientProfile::CHROME_CANARY}) {
+        EXPECT_FALSE(client_hello_extension(profile, TLSEXT_TYPE_server_padding).has_value());
+
+        auto anchors = client_hello_extension(profile, TLSEXT_TYPE_trust_anchors);
+        ASSERT_TRUE(anchors.has_value());
+        EXPECT_EQ(trust_anchors_expected, *anchors);
+
+        auto sigalgs = client_hello_extension(profile, TLSEXT_TYPE_signature_algorithms);
+        ASSERT_TRUE(sigalgs.has_value());
+        ASSERT_GE(sigalgs->size(), 4);
+        EXPECT_TRUE(ag::tls::test::is_grease_value((uint16_t) (((*sigalgs)[2] << 8) | (*sigalgs)[3])));
+    }
+
+    for (auto profile :
+            {ag::tls::TlsClientProfile::SAFARI, ag::tls::TlsClientProfile::FIREFOX, ag::tls::TlsClientProfile::OKHTTP,
+                    ag::tls::TlsClientProfile::OPENSSL_DEFAULT, ag::tls::TlsClientProfile::BORINGSSL_DEFAULT}) {
+        EXPECT_FALSE(client_hello_extension(profile, TLSEXT_TYPE_trust_anchors).has_value());
+        EXPECT_FALSE(client_hello_extension(profile, TLSEXT_TYPE_server_padding).has_value());
     }
 }
 

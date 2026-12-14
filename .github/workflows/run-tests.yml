@@ -14,18 +14,13 @@ permissions:
   id-token: write
 
 env:
-  # Image used for the containerized Linux and Android builds on `team-corelibs`.
-  CORELIBS_IMAGE: adguard/core-libs:2.12
+  # Image used for the containerized Linux and Android builds on `team-libs`.
+  CORELIBS_IMAGE: adguard/core-libs:2.15
 
 jobs:
-  resolve-images:
-    if: github.repository == 'AdGuardSoftwareLimited/native-libs-common'
-    uses: ./.github/workflows/resolve-images.yml
-
   tests:
     name: ${{ matrix.name }} build
     if: github.repository == 'AdGuardSoftwareLimited/native-libs-common'
-    needs: resolve-images
     strategy:
       fail-fast: false
       matrix:
@@ -33,7 +28,7 @@ jobs:
         # steps), and sccache hashes the compilation inputs itself.
         include:
           - name: Win
-            runs-on: '["ephemeral","ephemeral-vmwin","${{ needs.resolve-images.outputs.windows }}","ephemeral-limit-memory-4096","ephemeral-limit-cpu-4"]'
+            runs-on: '["ephemeral","ephemeral-vmwin","registry.int.agrd.dev/windows/windows2022-vs2022:@edge","ephemeral-limit-memory-4096","ephemeral-limit-cpu-4"]'
             container-image: ''
             shell: powershell
             artifact-name: test-results-windows
@@ -67,7 +62,7 @@ jobs:
               & conan remote login art "$env:ARTIFACTORY_USER" --password "$env:ARTIFACTORY_API_KEY"
               & conan upload -r art -c "*" 2>&1 | Select-String "Uploading" -SimpleMatch
           - name: Mac
-            runs-on: '["ephemeral","ephemeral-mac","${{ needs.resolve-images.outputs.macos }}","ephemeral-limit-memory-6144","ephemeral-limit-cpu-4"]'
+            runs-on: '["ephemeral","ephemeral-mac","registry.int.agrd.dev/macos/tahoe-github-xcode27-26.11:@edge","ephemeral-limit-memory-6144","ephemeral-limit-cpu-4"]'
             container-image: ''
             shell: bash
             artifact-name: test-results-macos
@@ -116,7 +111,7 @@ jobs:
   linux-tests:
     name: Linux build
     if: github.repository == 'AdGuardSoftwareLimited/native-libs-common'
-    runs-on: team-corelibs
+    runs-on: team-libs
     env:
       # sccache local-disk store, restored/saved by the registry-cache action as
       # an OCI blob; SCCACHE_CACHE_SIZE bounds the store (and the saved blob).
@@ -266,7 +261,7 @@ jobs:
   android-build:
     name: Android build
     if: github.repository == 'AdGuardSoftwareLimited/native-libs-common'
-    runs-on: team-corelibs
+    runs-on: team-libs
     env:
       SCCACHE_DIR: ${{ github.workspace }}/.sccache
       SCCACHE_CACHE_SIZE: 512M
